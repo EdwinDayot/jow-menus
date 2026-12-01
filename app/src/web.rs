@@ -1365,7 +1365,7 @@ mod dup_real {
         let mut dups = 0;
         for r in web {
             match super::duplicate_of(&kept, &r) {
-                Some(o) => { dups += 1; println!("{}  ≈  {} ({})", r.title, o.title, if o.source == super::SOURCE { "importée" } else { "Jow" }); }
+                Some(o) => { dups += 1; println!("DOUBLON {}  {}  ≈  {} ({})", r.id, r.title, o.title, if o.source == super::SOURCE { "importée" } else { "Jow" }); }
                 None => kept.push(r),
             }
         }

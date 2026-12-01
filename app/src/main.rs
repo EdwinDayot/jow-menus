@@ -16,7 +16,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Jow Menus")
             .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([900.0, 600.0]),
+            .with_min_inner_size([900.0, 600.0])
+            // Icône vide : eframe garde alors celle du paquet (AppIcon.icns) au lieu de la sienne.
+            .with_icon(std::sync::Arc::new(egui::IconData::default())),
         ..Default::default()
     };
     eframe::run_native(
