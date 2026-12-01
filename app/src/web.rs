@@ -21,7 +21,8 @@ use crate::store;
 pub const SOURCE: &str = "web";
 /// Pause entre deux pages d'un site : on reste un visiteur discret.
 const DELAY: Duration = Duration::from_millis(1200);
-const INGREDIENTS: &str = "web/ingredients.json";
+/// Correspondances nom → ingrédient Jow (v2 : contrôle du nom principal, classement de Jow).
+const INGREDIENTS: &str = "web/ingredients-v2.json";
 const UPLOADED: &str = "web/uploaded.json";
 const QUANTITIES: &str = "web/quantities.json";
 const SEARCH_LOG: &str = "web/searched.json";
@@ -379,6 +380,27 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Noms que Jow connaît sous un autre nom (sa recherche ne fait pas le lien).
+fn canonical(name: &str) -> String {
+    const SYNONYMS: [(&str, &str); 8] = [
+        ("steaks de soja", "steak végétal"),
+        ("steak de soja", "steak végétal"),
+        ("steaks vegetariens", "steak végétal"),
+        ("steak vegetarien", "steak végétal"),
+        ("steaks vegetaux", "steak végétal"),
+        ("hache de soja", "haché végétal"),
+        ("pates a lasagne", "lasagnes"),
+        ("feuilles de lasagne", "lasagnes"),
+    ];
+    // Comparés mot à mot, sans pluriel : « pâtes à lasagnes », « steaks de soja à la tomate ».
+    let n = words(name);
+    SYNONYMS
+        .iter()
+        .find(|(from, _)| n.starts_with(&words(from)))
+        .map(|(_, to)| to.to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
 /// L'ingrédient Jow est bien celui de la recette, pas un produit qui le contient. Jow nomme
 /// le produit d'abord, la forme entre parenthèses : son premier mot doit être dans la ligne
 /// (« tomates fraîches » → Tomate), ou la ligne doit décrire la forme en deux mots au moins
@@ -388,8 +410,12 @@ fn same_ingredient(query: &str, candidate: &str) -> bool {
     let (q, m, d) = (words(query), words(main), words(detail));
     // Catégories qui précèdent le produit chez Jow : « Sauce pesto », « Pâtes (coquillettes) ».
     const GENERIC: [&str; 8] = ["sauce", "feuille", "pate", "salade", "courge", "graine", "bouquet", "kit"];
+    // Morceaux et contenants : le produit est le mot suivant (« filets de saumon »).
+    const PARTS: [&str; 10] = ["filet", "blanc", "morceau", "tranche", "escalope", "cuisse", "dos", "pave", "brique", "boite"];
     let all: Vec<&String> = m.iter().chain(&d).collect();
-    m.first().is_some_and(|w| q.contains(w))
+    // Nom principal de la ligne : « steaks de soja à la tomate » parle de steaks, pas de tomate.
+    let head = q.iter().find(|w| !GENERIC.contains(&w.as_str()) && !PARTS.contains(&w.as_str()));
+    (m.first().is_some_and(|w| q.contains(w)) && head.is_none_or(|h| all.contains(&h)))
         // La forme seule ne suffit qu'avec au moins deux mots : « sésame » n'est pas du Tofu (sésame).
         || (q.len() >= 2 && q.iter().all(|w| d.contains(w)))
         || (m.first().is_some_and(|w| GENERIC.contains(&w.as_str()))
@@ -410,9 +436,8 @@ fn closeness(query: &str, candidate: &str) -> f64 {
     let (q, m, d) = (words(query), words(main), words(detail));
     let shared_main = m.iter().filter(|w| q.contains(w)).count() as f64;
     let shared_detail = d.iter().filter(|w| q.contains(w)).count() as f64;
-    let first = (q.first().is_some() && q.first() == m.first()) as u8 as f64;
     let extra = (m.len() + d.len()) as f64 - shared_main - shared_detail;
-    1.5 * shared_main + shared_detail + first - 0.2 * extra
+    1.5 * shared_main + shared_detail - 0.2 * extra
 }
 
 /// Ingrédient Jow correspondant à un nom, avec ce qu'il faut pour le régime et l'envoi.
@@ -467,6 +492,7 @@ impl Matcher {
     }
 
     pub fn find(&mut self, name: &str) -> Result<Option<JowIngredient>, String> {
+        let name = &canonical(name);
         let key = normalize(name);
         if key.is_empty() {
             return Ok(None);
@@ -488,14 +514,17 @@ impl Matcher {
             None,
             None,
         )?;
-        // Le meilleur des 5 premiers résultats ; à égalité, l'ordre de Jow.
+        // Parmi les 5 premiers résultats qui sont bien cet ingrédient, le plus proche du nom,
+        // l'ordre de Jow comptant aussi (il classe bien « Lasagnes » avant « Pâtes (spaghetti) »).
         let best = found.as_array().and_then(|a| {
-            a.iter().enumerate().max_by(|(i, x), (j, y)| {
-                let score = |v: &Value, k: usize| closeness(name, v["name"].as_str().unwrap_or_default()) - k as f64 * 0.01;
-                score(x, *i).total_cmp(&score(y, *j))
-            })
+            a.iter()
+                .enumerate()
+                .filter(|(_, v)| same_ingredient(name, v["name"].as_str().unwrap_or_default()))
+                .max_by(|(i, x), (j, y)| {
+                    let score = |v: &Value, k: usize| closeness(name, v["name"].as_str().unwrap_or_default()) - k as f64 * 0.3;
+                    score(x, *i).total_cmp(&score(y, *j))
+                })
         });
-        let best = best.filter(|(_, i)| same_ingredient(name, i["name"].as_str().unwrap_or_default()));
         let hit = match best.map(|(_, i)| i) {
             None => None,
             Some(i) => {
@@ -1169,6 +1198,11 @@ mod tests {
         assert!(same_ingredient("butternut", "Courge butternut"));
         assert!(!same_ingredient("poitrine fumée", "Truite fumée"));
         assert!(!same_ingredient("germes de soja", "Graines de soja"));
+        assert!(!same_ingredient("steaks de soja à la tomate", "Tomate"));
+        assert!(same_ingredient("filets de saumon", "Saumon (pavé)"));
+        assert!(same_ingredient("purée de tomate", "Tomate (purée)"));
+        assert!(same_ingredient(&canonical("steaks de soja à la tomate"), "Steak végétal"));
+        assert_eq!(canonical("pâtes à lasagnes"), "lasagnes");
     }
 
     #[test]
@@ -1177,6 +1211,7 @@ mod tests {
         assert!(closeness("sésame", "Graines de sésame") > closeness("sésame", "Tofu (sésame)"));
         assert!(closeness("tofu nature", "Tofu (nature)") > closeness("tofu nature", "Tofu (fumé)"));
         assert!(closeness("purée de tomate", "Tomate (purée)") > closeness("purée de tomate", "Purée d'amande"));
+        assert!(closeness("lasagnes", "Lasagnes (frais)") > closeness("lasagnes", "Pâtes (spaghetti)"));
     }
 
     #[test]
@@ -1370,5 +1405,24 @@ mod dup_real {
             }
         }
         println!("{dups} doublons");
+    }
+}
+
+#[cfg(test)]
+mod one_real {
+    /// Ingrédients d'une fiche lue maintenant (`URL=…`), sans rien enregistrer.
+    #[test]
+    #[ignore]
+    fn one_real() {
+        let url = std::env::var("URL").unwrap();
+        let page = super::get_text(&super::http(), &url).unwrap();
+        let mut matcher = super::Matcher::new(std::env::var("LLM").ok());
+        matcher.cache.clear();
+        let doc = super::to_jow(&url, &super::schema_recipe(&page).unwrap(), &mut matcher).unwrap().unwrap();
+        println!("{} (végé {})", doc["title"], doc["eatingHabitsCompatibility"]["vegetarian"]);
+        for c in doc["constituents"].as_array().unwrap() {
+            println!("   {:>6.3} {:<17} {}{}", c["quantityPerCover"].as_f64().unwrap(), c["unit"]["name"].as_str().unwrap(),
+                c["ingredient"]["name"].as_str().unwrap(), c["userText"].as_str().map(|t| format!("   [texte libre : {t}]")).unwrap_or_default());
+        }
     }
 }
