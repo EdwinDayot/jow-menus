@@ -256,6 +256,30 @@ impl Client {
         }
     }
 
+    /// Envoie la photo d'une recette perso (JPEG) et renvoie le chemin à mettre dans `imageUrl`.
+    pub fn upload_recipe_image(&self, token: &str, jpeg: Vec<u8>) -> Result<String, String> {
+        let part = reqwest::blocking::multipart::Part::bytes(jpeg)
+            .file_name("recette.jpg")
+            .mime_str("image/jpeg")
+            .map_err(|e| e.to_string())?;
+        let resp = self
+            .http
+            .post(format!("{API}/recipes/uploaded/image"))
+            .bearer_auth(token)
+            .header("Accept", "application/json")
+            .multipart(reqwest::blocking::multipart::Form::new().part("image", part))
+            .send()
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().map_err(|e| format!("photo : HTTP {status}, {e}"))?;
+        let body = if body.get("data").is_some() { body["data"].clone() } else { body };
+        body["imageUrl"]
+            .as_str()
+            .filter(|_| (200..300).contains(&status))
+            .map(String::from)
+            .ok_or_else(|| format!("photo refusée par Jow (HTTP {status})"))
+    }
+
     /// Crée une recette perso privée et renvoie son identifiant Jow.
     pub fn upload_recipe(&self, token: &str, body: &Value) -> Result<String, String> {
         let before = self.uploaded_recipe_ids(token)?;

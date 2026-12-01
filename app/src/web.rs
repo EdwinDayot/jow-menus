@@ -1040,6 +1040,25 @@ pub fn upload_body(doc: &Value, covers: u32) -> Value {
     })
 }
 
+/// Photo d'une recette en JPEG (seul format accepté par Jow avec le PNG), 1 600 px de côté au plus.
+fn jpeg_photo(url: &str) -> Result<Vec<u8>, String> {
+    let bytes = http()
+        .get(url)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.bytes())
+        .map_err(|e| e.to_string())?;
+    let mut img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    if img.width().max(img.height()) > 1600 {
+        img = img.resize(1600, 1600, image::imageops::FilterType::Lanczos3);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img.to_rgb8())
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85))
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 /// Identifiant Jow de la recette importée `id`, créée dans le compte Jow si besoin.
 pub fn ensure_uploaded(client: &Client, token: &str, id: &str, covers: u32) -> Result<String, String> {
     let mut map: HashMap<String, String> = store::read_json(UPLOADED).unwrap_or_default();
@@ -1048,7 +1067,17 @@ pub fn ensure_uploaded(client: &Client, token: &str, id: &str, covers: u32) -> R
         return Ok(jow_id.clone());
     }
     let doc = crate::catalog::read_doc(id).ok_or(format!("recette {id} introuvable"))?;
-    let jow_id = client.upload_recipe(token, &upload_body(&doc, covers))?;
+    let mut body = upload_body(&doc, covers);
+    // La photo du site si elle se télécharge et passe chez Jow ; sinon la recette part sans.
+    if let Some(path) = doc["imageUrl"]
+        .as_str()
+        .filter(|u| u.starts_with("http"))
+        .and_then(|url| jpeg_photo(url).ok())
+        .and_then(|jpeg| client.upload_recipe_image(token, jpeg).ok())
+    {
+        body["imageUrl"] = json!(path);
+    }
+    let jow_id = client.upload_recipe(token, &body)?;
     map.insert(id.to_string(), jow_id.clone());
     store::write_json(UPLOADED, &map)?;
     Ok(jow_id)
@@ -1200,12 +1229,21 @@ mod upload_real {
     #[test]
     #[ignore]
     fn upload_real() {
-        let url = "https://www.marmiton.org/recettes/recette_chili-con-tofu-et-legumes_172359.aspx";
-        let page = get_text(&http(), url).unwrap();
-        let doc = to_jow(url, &schema_recipe(&page).unwrap(), &mut Matcher::new(None)).unwrap().unwrap();
+        // Une recette déjà importée dont la photo existe encore.
+        let doc = std::fs::read_dir(crate::store::path("web/recipes"))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| crate::catalog::read_doc(e.file_name().to_string_lossy().trim_end_matches(".json.gz")))
+            .find(|d| d["imageUrl"].as_str().is_some_and(|u| jpeg_photo(u).is_ok()))
+            .expect("aucune recette importée avec photo");
+        println!("recette : {}", doc["title"]);
         let client = Client::new();
         let token = client.access_token().unwrap();
-        let body = upload_body(&doc, 2);
+        let mut body = upload_body(&doc, 2);
+        let jpeg = jpeg_photo(doc["imageUrl"].as_str().unwrap()).expect("photo");
+        let path = client.upload_recipe_image(&token, jpeg).expect("envoi de la photo");
+        println!("photo envoyée : {path}");
+        body["imageUrl"] = json!(path);
         let id = client.upload_recipe(&token, &body).expect("création");
         let list = client
             .call(Method::GET, "/recipes/uploaded?start=0&limit=100", Some(&token), None)
@@ -1214,6 +1252,7 @@ mod upload_real {
         let _ = client.call(Method::DELETE, &format!("/recipes/uploaded/{id}"), Some(&token), None);
         println!("envoyé : {} ingrédients Jow, {} étapes, 1re : {}",
             body["constituents"].as_array().unwrap().len(), body["directions"].as_array().unwrap().len(), body["directions"][0]["label"]);
+        println!("photo relue : {:?}", r["imageUrl"]);
         println!("relu : titre {:?}, {} ingrédients Jow, {} texte libre, {} placard, {} étapes, végé {:?}",
             r["title"], r["constituents"].as_array().map_or(0, |a| a.len()), r["userConstituents"].as_array().map_or(0, |a| a.len()),
             r["additionalConstituents"].as_array().map_or(0, |a| a.len()), r["directions"].as_array().map_or(0, |a| a.len()),
@@ -1274,5 +1313,23 @@ mod same_real {
         }
         refused.sort();
         println!("{kept} gardées, {} refusées :\n{}", refused.len(), refused.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod photo_real {
+    /// Photo d'une recette importée convertie en JPEG, sans rien envoyer à Jow.
+    #[test]
+    #[ignore]
+    fn photo_real() {
+        let dir = crate::store::path("web/recipes");
+        let entry = std::fs::read_dir(dir).unwrap().flatten().next().unwrap();
+        let id = entry.file_name().to_string_lossy().trim_end_matches(".json.gz").to_string();
+        let doc = crate::catalog::read_doc(&id).unwrap();
+        let url = doc["imageUrl"].as_str().unwrap();
+        let jpeg = super::jpeg_photo(url).unwrap();
+        let img = image::load_from_memory(&jpeg).unwrap();
+        println!("{url} → JPEG {} Ko, {}×{}", jpeg.len() / 1024, img.width(), img.height());
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.len() < 10 * 1024 * 1024);
     }
 }
