@@ -957,7 +957,21 @@ pub fn search(queries: Vec<String>, model: Option<String>, stop: Arc<AtomicBool>
     let _ = tx.send(Progress::Done(result));
 }
 
-/// Recette du catalogue qui est déjà ce plat : même titre, ou mêmes ingrédients (au moins 80 %).
+/// Mots d'un titre, sans ordre, accents, pluriel ni petits mots : « Braisé de bœuf aux carottes »
+/// et « Bœuf braisé aux carottes » donnent la même clé.
+fn title_key(title: &str) -> Vec<String> {
+    const SMALL: [&str; 10] = ["aux", "les", "des", "une", "avec", "sur", "par", "facon", "maison", "recette"];
+    let mut key: Vec<String> = words(title)
+        .into_iter()
+        .filter(|w| !SMALL.contains(&w.as_str()))
+        .collect();
+    key.sort();
+    key.dedup();
+    key
+}
+
+/// Recette du catalogue qui est déjà ce plat : même titre (aux mots près), ou mêmes ingrédients
+/// (au moins 80 %).
 pub fn duplicate_of<'a>(catalog: &'a [Recipe], r: &Recipe) -> Option<&'a Recipe> {
     let names = |r: &Recipe| -> HashSet<String> {
         r.ingredients
@@ -966,13 +980,13 @@ pub fn duplicate_of<'a>(catalog: &'a [Recipe], r: &Recipe) -> Option<&'a Recipe>
             .map(|i| normalize(&i.name))
             .collect()
     };
-    let title = normalize(&r.title);
+    let title = title_key(&r.title);
     let mine = names(r);
     catalog.iter().find(|other| {
         if other.id == r.id {
             return false;
         }
-        if normalize(&other.title) == title {
+        if !title.is_empty() && title_key(&other.title) == title {
             return true;
         }
         let theirs = names(other);
@@ -1131,6 +1145,10 @@ mod tests {
         assert_eq!(duplicate_of(&catalog, &same_title).map(|r| r.id.as_str()), Some("b"));
         let same_food = recipe("web-2", "Chili con tofu", &["Haricots rouges (sec)", "Tomate", "Oignon rouge", "Maïs (conserve)", "Cumin (moulu)"]);
         assert_eq!(duplicate_of(&catalog, &same_food).map(|r| r.id.as_str()), Some("a"));
+        let reworded = recipe("web-4", "Dal lentilles corail", &["Lentilles corail", "Tomate"]);
+        assert_eq!(duplicate_of(&catalog, &reworded).map(|r| r.id.as_str()), Some("b"));
+        let plural = recipe("web-5", "Chilis sin carne", &["Riz"]);
+        assert_eq!(duplicate_of(&catalog, &plural).map(|r| r.id.as_str()), Some("a"));
         let other = recipe("web-3", "Curry de pois chiches", &["Pois chiches (secs)", "Tomate", "Curry (poudre)"]);
         assert!(duplicate_of(&catalog, &other).is_none());
     }
@@ -1331,5 +1349,26 @@ mod photo_real {
         let img = image::load_from_memory(&jpeg).unwrap();
         println!("{url} → JPEG {} Ko, {}×{}", jpeg.len() / 1024, img.width(), img.height());
         assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.len() < 10 * 1024 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod dup_real {
+    /// Recettes importées qui doublonnent une recette Jow ou une importée plus ancienne.
+    #[test]
+    #[ignore]
+    fn dup_real() {
+        let catalog = crate::catalog::load();
+        let (jow, mut web): (Vec<_>, Vec<_>) = catalog.into_iter().partition(|r| r.source != super::SOURCE);
+        web.sort_by_key(|r| r.id.trim_start_matches("web-").parse::<u64>().unwrap_or(0));
+        let mut kept = jow.clone();
+        let mut dups = 0;
+        for r in web {
+            match super::duplicate_of(&kept, &r) {
+                Some(o) => { dups += 1; println!("{}  ≈  {} ({})", r.title, o.title, if o.source == super::SOURCE { "importée" } else { "Jow" }); }
+                None => kept.push(r),
+            }
+        }
+        println!("{dups} doublons");
     }
 }

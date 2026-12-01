@@ -347,3 +347,19 @@ mod tests {
         println!("équipements : {}", names(&profile.tools));
     }
 }
+
+#[cfg(test)]
+mod uploaded_real {
+    /// Recettes perso du compte Jow (lecture seule) : `cargo test uploaded_list_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn uploaded_list_real() {
+        let c = super::Client::new();
+        let t = c.access_token().unwrap();
+        let page = c.call(reqwest::Method::GET, "/recipes/uploaded?start=0&limit=100", Some(&t), None).unwrap();
+        println!("total {}", page["total"]);
+        for r in page["recipes"].as_array().unwrap() {
+            println!("{}  {}  {}", r["id"], r["createdAt"], r["title"]);
+        }
+    }
+}
