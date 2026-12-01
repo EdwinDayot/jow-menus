@@ -452,6 +452,73 @@ pub struct JowIngredient {
     pub habits: HashMap<String, bool>,
 }
 
+/// Ingrédient Jow pour un nom (déjà canonique) : parmi les 5 premiers résultats de la recherche
+/// Jow qui sont bien cet ingrédient, le plus proche du nom (l'ordre de Jow comptant aussi : il
+/// classe bien « Lasagnes » avant « Pâtes (spaghetti) »), avec son régime et ses unités.
+fn lookup(client: &Client, name: &str) -> Result<Option<JowIngredient>, String> {
+    // Jow trouve mieux au singulier en -x (« poireaux » → « poireau »).
+    let query = name
+        .split(' ')
+        .map(|w| w.strip_suffix('x').filter(|s| s.len() > 3).unwrap_or(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let found = client.call(
+        Method::GET,
+        &format!(
+            "/ingredients/search?query={}&limit=5&start=0&availabilityZoneId=FR",
+            url_encode(&query)
+        ),
+        None,
+        None,
+    )?;
+    let best = found.as_array().and_then(|a| {
+        a.iter()
+            .enumerate()
+            .filter(|(_, v)| same_ingredient(name, v["name"].as_str().unwrap_or_default()))
+            .max_by(|(i, x), (j, y)| {
+                let score = |v: &Value, k: usize| {
+                    closeness(name, v["name"].as_str().unwrap_or_default()) - k as f64 * 0.3
+                };
+                score(x, *i).total_cmp(&score(y, *j))
+            })
+    });
+    let Some((_, i)) = best else {
+        return Ok(None);
+    };
+    let id = i["id"].as_str().unwrap_or_default().to_string();
+    let detail = client.call(
+        Method::GET,
+        &format!("/ingredient/{id}?availabilityZoneId=FR"),
+        None,
+        None,
+    )?;
+    let unit = |u: &Value| Some((u["name"].as_str()?.to_string(), u["id"].as_str()?.to_string()));
+    let mut units: Vec<(String, String)> = unit(&i["naturalUnit"]).into_iter().collect();
+    units.extend(
+        i["alternativeUnits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| unit(&a["unit"])),
+    );
+    Ok(Some(JowIngredient {
+        name: i["name"].as_str().unwrap_or(name).to_string(),
+        image_url: i["imageUrl"].as_str().unwrap_or_default().to_string(),
+        taste_ids: i["tastes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["id"].as_str().map(String::from))
+            .collect(),
+        units,
+        habits: DIETS
+            .iter()
+            .map(|d| (d.to_string(), detail["eatingHabitsCompatibility"][d].as_bool() == Some(true)))
+            .collect(),
+        id,
+    }))
+}
+
 /// Correspondances nom → ingrédient Jow, gardées entre deux recherches.
 pub struct Matcher {
     client: Client,
@@ -501,75 +568,41 @@ impl Matcher {
             // Correspondances gardées avant le contrôle `same_ingredient` : revérifiées.
             return Ok(hit.clone().filter(|j| same_ingredient(name, &j.name)));
         }
-        // Jow trouve mieux au singulier en -x (« poireaux » → « poireau »).
-        let query = name
-            .split(' ')
-            .map(|w| w.strip_suffix('x').filter(|s| s.len() > 3).unwrap_or(w))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let query = url_encode(&query);
-        let found = self.client.call(
-            Method::GET,
-            &format!("/ingredients/search?query={query}&limit=5&start=0&availabilityZoneId=FR"),
-            None,
-            None,
-        )?;
-        // Parmi les 5 premiers résultats qui sont bien cet ingrédient, le plus proche du nom,
-        // l'ordre de Jow comptant aussi (il classe bien « Lasagnes » avant « Pâtes (spaghetti) »).
-        let best = found.as_array().and_then(|a| {
-            a.iter()
-                .enumerate()
-                .filter(|(_, v)| same_ingredient(name, v["name"].as_str().unwrap_or_default()))
-                .max_by(|(i, x), (j, y)| {
-                    let score = |v: &Value, k: usize| closeness(name, v["name"].as_str().unwrap_or_default()) - k as f64 * 0.3;
-                    score(x, *i).total_cmp(&score(y, *j))
-                })
-        });
-        let hit = match best.map(|(_, i)| i) {
-            None => None,
-            Some(i) => {
-                let id = i["id"].as_str().unwrap_or_default().to_string();
-                let detail = self.client.call(
-                    Method::GET,
-                    &format!("/ingredient/{id}?availabilityZoneId=FR"),
-                    None,
-                    None,
-                )?;
-                let unit = |u: &Value| {
-                    Some((u["name"].as_str()?.to_string(), u["id"].as_str()?.to_string()))
-                };
-                let mut units: Vec<(String, String)> = unit(&i["naturalUnit"]).into_iter().collect();
-                units.extend(
-                    i["alternativeUnits"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|a| unit(&a["unit"])),
-                );
-                Some(JowIngredient {
-                    name: i["name"].as_str().unwrap_or(name).to_string(),
-                    image_url: i["imageUrl"].as_str().unwrap_or_default().to_string(),
-                    taste_ids: i["tastes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|t| t["id"].as_str().map(String::from))
-                        .collect(),
-                    units,
-                    habits: DIETS
-                        .iter()
-                        .map(|d| {
-                            let on = detail["eatingHabitsCompatibility"][d].as_bool() == Some(true);
-                            (d.to_string(), on)
-                        })
-                        .collect(),
-                    id,
-                })
-            }
-        };
+        let hit = lookup(&self.client, name)?;
         self.cache.insert(key, hit.clone());
         thread::sleep(Duration::from_millis(150));
         Ok(hit)
+    }
+
+    /// Cherche d'avance chez Jow, sur plusieurs fils, les ingrédients pas encore en cache.
+    pub fn prefetch(&mut self, names: &[String]) -> Result<(), String> {
+        let mut todo: Vec<(String, String)> = Vec::new();
+        for n in names {
+            let name = canonical(n);
+            let key = normalize(&name);
+            if !key.is_empty() && !self.cache.contains_key(&key) && !todo.iter().any(|(k, _)| *k == key) {
+                todo.push((key, name));
+            }
+        }
+        let chunk = todo.len().div_ceil(4).max(1);
+        let found: Vec<Result<Vec<(String, Option<JowIngredient>)>, String>> = thread::scope(|s| {
+            let handles: Vec<_> = todo
+                .chunks(chunk)
+                .map(|part| {
+                    s.spawn(move || {
+                        let client = Client::new();
+                        part.iter()
+                            .map(|(key, name)| Ok((key.clone(), lookup(&client, name)?)))
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("fil interrompu".into()))).collect()
+        });
+        for part in found {
+            self.cache.extend(part?);
+        }
+        Ok(())
     }
 }
 
@@ -586,9 +619,65 @@ fn url_encode(s: &str) -> String {
 
 // ---------- Conversion en recette au format Jow ----------
 
+/// Ce que le modèle avait dit d'une recette déjà importée (titre, envies, régime).
+fn previous_rating(prev: &Value) -> crate::enrich::Rating {
+    let diets_from = if prev["modelDiets"].is_object() {
+        &prev["modelDiets"]
+    } else {
+        // Importée avant l'enregistrement de l'avis du modèle : son régime final en tient lieu.
+        &prev["eatingHabitsCompatibility"]
+    };
+    crate::enrich::Rating {
+        title: prev["title"].as_str().map(String::from),
+        envies: prev["envies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str())
+            .filter(|e| *e != "protein") // recalculé
+            .map(String::from)
+            .collect(),
+        diets: DIETS
+            .iter()
+            .map(|d| (d.to_string(), diets_from[d].as_bool() == Some(true)))
+            .collect(),
+    }
+}
+
+/// Identifiant d'une recette importée : le numéro de la fiche (`…_172359.aspx` → `web-172359`).
+fn web_id(url: &str) -> String {
+    format!(
+        "web-{}",
+        url.trim_end_matches(".aspx").rsplit(['_', '/']).next().unwrap_or_default()
+    )
+}
+
+/// Lignes d'ingrédients d'une recette schema.org ; « sel, poivre » sans quantité en donne deux.
+fn ingredient_lines(r: &Value) -> Vec<String> {
+    r["recipeIngredient"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str())
+        .flat_map(|l| {
+            if leading_quantity(l).0.is_none() && (l.contains(',') || l.contains(" et ")) {
+                l.split([','])
+                    .flat_map(|p| p.split(" et "))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![l.to_string()]
+            }
+        })
+        .collect()
+}
+
 /// Recette schema.org → document au format des recettes Jow (lu par `catalog::trim`).
 /// `None` si ce n'est pas un plat principal ou s'il manque les calories et protéines.
-pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Value>, String> {
+///
+/// `previous` : la même recette déjà importée, dont on garde le titre, les envies et l'avis du
+/// modèle sur le régime (seuls les ingrédients sont relus, sans redemander au modèle).
+pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Value>) -> Result<Option<Value>, String> {
     let category = r["recipeCategory"].to_string().to_lowercase();
     if !category.contains("plat") {
         return Ok(None);
@@ -604,23 +693,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Valu
     // Ligne sans équivalent Jow : son régime est inconnu.
     let mut unknown = false;
     let (mut constituents, mut basics) = (Vec::new(), Vec::new());
-    let lines: Vec<String> = r["recipeIngredient"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l.as_str())
-        .flat_map(|l| {
-            // « sel, poivre » sans quantité : deux ingrédients.
-            if leading_quantity(l).0.is_none() && (l.contains(',') || l.contains(" et ")) {
-                l.split([','])
-                    .flat_map(|p| p.split(" et "))
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            } else {
-                vec![l.to_string()]
-            }
-        })
-        .collect();
+    let lines = ingredient_lines(r);
     for raw in &lines {
         let line = parse_line(raw);
         if line.name.is_empty() {
@@ -709,14 +782,20 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Valu
     if constituents.len() < 2 {
         return Ok(None);
     }
-    let original_title = clean_title(r["name"].as_str().unwrap_or_default());
+    let original_title = previous
+        .and_then(|p| p["originalTitle"].as_str())
+        .map(String::from)
+        .unwrap_or_else(|| clean_title(r["name"].as_str().unwrap_or_default()));
     let title = original_title.clone();
     let directions = steps(&r["recipeInstructions"]);
     // Le modèle local lit la recette telle qu'écrite : régime (en plus de celui des ingrédients
     // Jow) et envies. Sans lui, une ligne inconnue rend la recette incompatible avec les régimes.
-    let rating = matcher.model.as_deref().and_then(|model| {
-        crate::enrich::rate(model, &title, &lines, &directions).ok().flatten()
-    });
+    let rating = match previous {
+        Some(prev) => Some(previous_rating(prev)),
+        None => matcher.model.as_deref().and_then(|model| {
+            crate::enrich::rate(model, &title, &lines, &directions).ok().flatten()
+        }),
+    };
     let mut envies = Vec::new();
     match &rating {
         Some(rating) => {
@@ -734,6 +813,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Valu
     }
     // Titre descriptif du modèle ; celui du site reste dans la fiche.
     let title = rating.as_ref().and_then(|r| r.title.clone()).unwrap_or(title);
+    let model_diets = rating.as_ref().map(|r| r.diets.clone());
     // Ce qu'impliquent les régimes : vegan ⇒ végétarien ⇒ sans porc et pescétarien.
     if habits["vegan"] {
         habits.insert("vegetarian", true);
@@ -742,13 +822,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Valu
         habits.insert("porkless", true);
         habits.insert("pescatarian", true);
     }
-    let id = format!(
-        "web-{}",
-        url.trim_end_matches(".aspx")
-            .rsplit(['_', '/'])
-            .next()
-            .unwrap_or_default()
-    );
+    let id = web_id(url);
     let rating = as_number(&r["aggregateRating"]["ratingValue"]);
     let count = as_number(&r["aggregateRating"]["reviewCount"])
         .or(as_number(&r["aggregateRating"]["ratingCount"]))
@@ -788,6 +862,9 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher) -> Result<Option<Valu
         "additionalConstituents": basics,
         "directions": directions.iter().map(|s| json!({"label": s})).collect::<Vec<_>>(),
         "envies": envies,
+        // Pour relire les ingrédients plus tard sans réseau ni modèle.
+        "source": r,
+        "modelDiets": model_diets,
         "imageUrl": image(&r["image"]),
     })))
 }
@@ -891,6 +968,71 @@ pub fn retitle(model: String, ids: Vec<String>, tx: Sender<Recipe>) {
     }
 }
 
+/// Relit les ingrédients des recettes importées avec les règles actuelles, sans redemander au
+/// modèle (titre, envies et son avis sur le régime sont gardés). La fiche d'origine est relue sur
+/// le site seulement si elle n'est pas enregistrée dans la recette ; fiches et ingrédients Jow
+/// sont lus sur plusieurs fils. Chaque recette relue est envoyée par `Found`.
+pub fn refresh_imported(ids: Vec<String>, model: Option<String>, tx: Sender<Progress>) {
+    let result = (|| -> Result<(), String> {
+        let docs: Vec<Value> = ids.iter().filter_map(|id| crate::catalog::read_doc(id)).collect();
+        // Fiches d'origine : enregistrées, ou relues sur le site (4 fils, une page par seconde chacun).
+        let missing: Vec<&Value> = docs.iter().filter(|d| !d["source"].is_object()).collect();
+        let _ = tx.send(Progress::Message(format!("Relecture de {} fiches Marmiton…", missing.len())));
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let fetched: HashMap<String, Value> = thread::scope(|s| {
+            let handles: Vec<_> = missing
+                .chunks(missing.len().div_ceil(4).max(1))
+                .map(|part| {
+                    let (tx, done, total) = (tx.clone(), &done, missing.len());
+                    s.spawn(move || {
+                        let http = http();
+                        let mut out = Vec::new();
+                        for d in part {
+                            let url = d["url"].as_str().unwrap_or_default();
+                            if let Some(schema) = get_text(&http, url).ok().and_then(|p| schema_recipe(&p)) {
+                                out.push((d["id"].as_str().unwrap_or_default().to_string(), schema));
+                            }
+                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = tx.send(Progress::Step(n, total));
+                            thread::sleep(Duration::from_secs(1));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let source = |d: &Value| -> Option<Value> {
+            if d["source"].is_object() {
+                Some(d["source"].clone())
+            } else {
+                fetched.get(d["id"].as_str()?).cloned()
+            }
+        };
+        let mut matcher = Matcher::new(model);
+        let names: Vec<String> = docs
+            .iter()
+            .filter_map(source)
+            .flat_map(|s| ingredient_lines(&s))
+            .map(|l| parse_line(&l).name)
+            .collect();
+        let _ = tx.send(Progress::Message(format!("Recherche des ingrédients chez Jow ({} lignes)…", names.len())));
+        matcher.prefetch(&names)?;
+        for (i, d) in docs.iter().enumerate() {
+            let _ = tx.send(Progress::Step(i, docs.len()));
+            let (Some(schema), Some(url)) = (source(d), d["url"].as_str()) else {
+                continue;
+            };
+            if let Some(doc) = to_jow(url, &schema, &mut matcher, Some(d))? {
+                let _ = tx.send(Progress::Found(doc));
+            }
+        }
+        matcher.save();
+        Ok(())
+    })();
+    let _ = tx.send(Progress::Done(result));
+}
+
 /// Un des termes n'a encore jamais été cherché (ni épuisé).
 pub fn unexplored(queries: &[String]) -> bool {
     let log: SearchLog = store::read_json(SEARCH_LOG).unwrap_or_default();
@@ -963,7 +1105,7 @@ pub fn search(queries: Vec<String>, model: Option<String>, stop: Arc<AtomicBool>
             if let Ok(page) = get_text(&http, url) {
                 thread::sleep(DELAY);
                 if let Some(schema) = schema_recipe(&page)
-                    && let Some(doc) = to_jow(url, &schema, &mut matcher)?
+                    && let Some(doc) = to_jow(url, &schema, &mut matcher, crate::catalog::read_doc(&web_id(url)).as_ref())?
                 {
                     let _ = tx.send(Progress::Found(doc));
                 }
@@ -1251,7 +1393,7 @@ mod real {
             for url in marmiton_results(&html).into_iter().take(10) {
                 let page = get_text(&http, &url).unwrap();
                 thread::sleep(DELAY);
-                if let Some(doc) = schema_recipe(&page).and_then(|s| to_jow(&url, &s, &mut matcher).unwrap()) {
+                if let Some(doc) = schema_recipe(&page).and_then(|s| to_jow(&url, &s, &mut matcher, None).unwrap()) {
                     docs.push(doc);
                 }
             }
@@ -1418,11 +1560,67 @@ mod one_real {
         let page = super::get_text(&super::http(), &url).unwrap();
         let mut matcher = super::Matcher::new(std::env::var("LLM").ok());
         matcher.cache.clear();
-        let doc = super::to_jow(&url, &super::schema_recipe(&page).unwrap(), &mut matcher).unwrap().unwrap();
+        let doc = super::to_jow(&url, &super::schema_recipe(&page).unwrap(), &mut matcher, None).unwrap().unwrap();
         println!("{} (végé {})", doc["title"], doc["eatingHabitsCompatibility"]["vegetarian"]);
         for c in doc["constituents"].as_array().unwrap() {
             println!("   {:>6.3} {:<17} {}{}", c["quantityPerCover"].as_f64().unwrap(), c["unit"]["name"].as_str().unwrap(),
                 c["ingredient"]["name"].as_str().unwrap(), c["userText"].as_str().map(|t| format!("   [texte libre : {t}]")).unwrap_or_default());
         }
+    }
+}
+
+#[cfg(test)]
+mod affected_real {
+    use super::*;
+
+    /// Correspondances de l'ancien cache que les règles actuelles changent, et recettes concernées.
+    #[test]
+    #[ignore]
+    fn affected_real() {
+        let old: HashMap<String, Option<JowIngredient>> = crate::store::read_json("web/ingredients.json").unwrap();
+        let changed: HashSet<String> = old
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|j| (k, j)))
+            .filter(|(k, j)| canonical(k) != **k || !same_ingredient(k, &j.name))
+            .map(|(_, j)| j.id.clone())
+            .collect();
+        let dir = crate::store::path("web/recipes");
+        let docs: Vec<Value> = std::fs::read_dir(dir).unwrap().flatten()
+            .filter_map(|e| crate::catalog::read_doc(e.file_name().to_string_lossy().trim_end_matches(".json.gz")))
+            .collect();
+        let hit = docs.iter().filter(|d| d["constituents"].as_array().unwrap().iter()
+            .any(|c| c["ingredient"]["id"].as_str().is_some_and(|id| changed.contains(id)))).count();
+        println!("{} ingrédients Jow concernés, {hit} recettes sur {}", changed.len(), docs.len());
+    }
+}
+
+#[cfg(test)]
+mod refresh_real {
+    /// Mise à jour des ingrédients sur 20 recettes importées (rien n'est enregistré dans les recettes).
+    #[test]
+    #[ignore]
+    fn refresh_real() {
+        let mut ids: Vec<String> = std::fs::read_dir(crate::store::path("web/recipes")).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().trim_end_matches(".json.gz").to_string())
+            .filter(|id| id != "web-95431").take(19).collect();
+        ids.insert(0, "web-95431".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        super::refresh_imported(ids, crate::llm::Settings::load().model, tx);
+        let mut n = 0;
+        for p in rx.iter() {
+            match p {
+                super::Progress::Found(d) => {
+                    n += 1;
+                    if d["id"] == "web-95431" {
+                        let names: Vec<&str> = d["constituents"].as_array().unwrap().iter().filter_map(|c| c["ingredient"]["name"].as_str()).collect();
+                        println!("{} : {names:?} ; titre gardé : {}", d["id"], d["title"]);
+                    }
+                }
+                super::Progress::Done(r) => { r.unwrap(); break }
+                _ => {}
+            }
+        }
+        println!("{n} recettes relues en {:.0} s", start.elapsed().as_secs_f64());
     }
 }

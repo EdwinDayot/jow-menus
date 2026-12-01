@@ -108,6 +108,8 @@ pub struct App {
     web_stop: Option<Arc<AtomicBool>>,
     /// « Tout relire » demandé pendant une recherche : fait dès qu'elle s'est arrêtée.
     web_restart: bool,
+    /// La tâche web en cours relit les ingrédients des recettes importées (pas une recherche).
+    web_refreshing: bool,
     /// Recettes importées renommées par le modèle (une fois), au fil de l'eau.
     retitle: Option<Receiver<Recipe>>,
 
@@ -154,6 +156,7 @@ impl App {
             web_unexplored: None,
             web_stop: None,
             web_restart: false,
+            web_refreshing: false,
             retitle: None,
 
             show_llm: false,
@@ -485,6 +488,27 @@ impl App {
         }
     }
 
+    /// Relit les ingrédients des recettes importées avec les règles actuelles (sans le modèle).
+    fn refresh_imported(&mut self) {
+        let ids: Vec<String> = self
+            .catalog
+            .iter()
+            .filter(|r| r.source == web::SOURCE)
+            .map(|r| r.id.clone())
+            .collect();
+        let (tx, rx) = channel();
+        let model = self.llm.model.clone();
+        thread::spawn(move || web::refresh_imported(ids, model, tx));
+        self.web_tally = WebTally::default();
+        self.web_refreshing = true;
+        self.web_step = None;
+        self.web_stop = None;
+        self.web_task = Some(Task {
+            rx,
+            label: "Mise à jour des ingrédients des recettes importées…".into(),
+        });
+    }
+
     fn search_web(&mut self) {
         let queries: Vec<String> = web_suggestions(&self.criteria)
             .split(", ")
@@ -581,6 +605,20 @@ impl App {
         // recettes compatibles monte pendant la recherche.
         let mut added = 0;
         for doc in found {
+            if self.web_refreshing {
+                // Mise à jour d'une recette importée : rien à filtrer.
+                if let Some(i) = doc["id"].as_str().and_then(|id| self.catalog.iter().position(|r| r.id == id)) {
+                    match catalog::add_web(&doc) {
+                        Ok(r) => {
+                            self.catalog[i] = r;
+                            self.web_tally.updated += 1;
+                            added += 1;
+                        }
+                        Err(e) => self.notice = Some((e, true)),
+                    }
+                }
+                continue;
+            }
             // Recette déjà importée, relue : on garde la nouvelle lecture.
             let existing = doc["id"].as_str().and_then(|id| {
                 self.catalog.iter().position(|r| r.id == id && r.source == web::SOURCE)
@@ -623,6 +661,13 @@ impl App {
         self.web_task = None;
         self.web_stop = None;
         self.web_unexplored = None;
+        if std::mem::take(&mut self.web_refreshing) {
+            self.web_summary = Some(format!("Ingrédients relus : {} recettes importées mises à jour.", self.web_tally.updated));
+            if let Err(e) = result {
+                self.notice = Some((format!("Mise à jour des ingrédients interrompue : {e}"), true));
+            }
+            return;
+        }
         if self.web_restart {
             self.restart_web();
             return;
@@ -1484,7 +1529,7 @@ impl App {
         let p = palette_of(ctx);
         let mut open = self.show_web;
         let (mut open_llm, mut search_now, mut auto) = (false, false, self.web.auto);
-        let mut restart = false;
+        let (mut restart, mut refresh) = (false, false);
         let imported = self.catalog.iter().filter(|r| r.source == web::SOURCE).count();
         let busy = self.web_task.is_some();
         modal(ctx, "Recettes du web", &mut open, |ui| {
@@ -1507,8 +1552,12 @@ impl App {
                 .add_enabled(!busy, egui::Button::new("Chercher maintenant"))
                 .on_hover_text("Lit la page suivante de chaque recherche, même si assez de recettes correspondent déjà")
                 .clicked();
+            refresh = ui
+                .add_enabled(!busy, egui::Button::new("Mettre à jour les ingrédients"))
+                .on_hover_text("Relit les ingrédients des recettes importées avec les règles actuelles, sans repasser par le modèle (quelques minutes, puis quelques secondes les fois suivantes)")
+                .clicked();
             restart = ui
-                .add_enabled(!self.web_restart, egui::Button::new("Tout relire depuis le début"))
+                .add_enabled(!self.web_restart && !self.web_refreshing, egui::Button::new("Tout relire depuis le début"))
                 .on_hover_text("Repart de la page 1 de chaque recherche et relit toutes les recettes ; celles déjà importées sont mises à jour (ingrédients, régime, titre)")
                 .clicked();
             ui.add_space(12.0);
@@ -1528,7 +1577,9 @@ impl App {
                 self.notice = Some((format!("Réglage non enregistré : {e}"), true));
             }
         }
-        if restart {
+        if refresh {
+            self.refresh_imported();
+        } else if restart {
             self.web_restart = true;
             // Recherche en cours : on l'arrête, la relecture part quand elle s'est arrêtée.
             match (&mut self.web_task, &self.web_stop) {
