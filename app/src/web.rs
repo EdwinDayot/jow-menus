@@ -959,7 +959,8 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Val
             }
         }
     }
-    if constituents.len() < 2 {
+    // Jow exige au moins 2 de ses ingrédients pour créer la recette (le texte libre ne compte pas).
+    if constituents.iter().filter(|c| c["userText"].is_null()).count() < 2 {
         return Ok(None);
     }
     let original_title = previous
@@ -1413,13 +1414,19 @@ pub fn upload_body(doc: &Value, covers: u32) -> Value {
         "label": cut(&format!("Recette d'origine : {}", doc["url"].as_str().unwrap_or_default()), 350),
         "involvedIngredients": []
     }));
+    // Jow refuse un temps de préparation nul (erreur 500) : à défaut, le temps total, ou 10 min.
+    let preparation = [&doc["preparationTime"], &doc["totalPreparationAndCookingTime"]]
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .find(|t| *t > 0)
+        .unwrap_or(10);
     json!({
         "title": cut(doc["title"].as_str().unwrap_or("Recette"), 50),
         "userCoversCount": covers.clamp(1, 20),
         "staticCoversCount": false,
         "recipeFamily": MAIN_FAMILY,
         "requiredTools": [],
-        "preparationTime": doc["preparationTime"],
+        "preparationTime": preparation,
         "cookingTime": doc["cookingTime"],
         "restingTime": 0,
         "constituents": known,
@@ -1467,7 +1474,10 @@ pub fn ensure_uploaded(client: &Client, token: &str, id: &str, covers: u32) -> R
     {
         body["imageUrl"] = json!(path);
     }
-    let jow_id = client.upload_recipe(token, &body)?;
+    let title = doc["title"].as_str().unwrap_or(id);
+    let jow_id = client
+        .upload_recipe(token, &body)
+        .map_err(|e| format!("Jow refuse de créer la recette importée « {title} » : {e}"))?;
     map.insert(id.to_string(), jow_id.clone());
     store::write_json(UPLOADED, &map)?;
     Ok(jow_id)
@@ -1927,5 +1937,32 @@ mod audit_real {
         matcher.save();
         std::fs::write(&out, rows.join("\n")).unwrap();
         println!("{} lignes écrites dans {out}", rows.len() - 1);
+    }
+}
+
+#[cfg(test)]
+mod bodies_real {
+    /// Corps d'envoi de toutes les recettes importées, vérifiés sans rien envoyer.
+    #[test]
+    #[ignore]
+    fn bodies_real() {
+        let mut issues = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for e in std::fs::read_dir(crate::store::path("web/recipes")).unwrap().flatten() {
+            let id = e.file_name().to_string_lossy().trim_end_matches(".json.gz").to_string();
+            let doc = crate::catalog::read_doc(&id).unwrap();
+            let body = super::upload_body(&doc, 2);
+            let mut add = |k: &str| issues.entry(k.to_string()).or_default().push(doc["title"].as_str().unwrap().to_string());
+            for c in body["constituents"].as_array().unwrap() {
+                if c["quantityPerCover"].as_f64().unwrap_or(0.0) <= 0.0 { add("quantité nulle"); }
+                if !c["unit"].is_string() { add("unité absente"); }
+                if !c["ingredient"].is_string() { add("ingrédient absent"); }
+            }
+            if body["constituents"].as_array().unwrap().len() < 2 { add("moins de 2 ingrédients"); }
+            if body["preparationTime"].is_null() || body["cookingTime"].is_null() { add("temps absent"); }
+            if body["preparationTime"].as_f64() == Some(0.0) { add("temps de préparation nul"); }
+            if body["directions"].as_array().unwrap().iter().any(|d| d["label"].as_str().unwrap_or("").trim().is_empty()) { add("étape vide"); }
+            if body["title"].as_str().unwrap().chars().count() > 50 { add("titre trop long"); }
+        }
+        for (k, v) in &issues { println!("{k} : {} recettes, ex. {:?}", v.len(), &v[..v.len().min(3)]); }
     }
 }

@@ -20,7 +20,7 @@ use crate::jow::{ApiError, Client};
 use crate::store;
 
 /// Changer de nom quand les champs de `Recipe` changent : l'app reconstruit alors depuis le cache.
-const CATALOG: &str = "catalog-v9.json";
+const CATALOG: &str = "catalog-v10.json";
 const DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,6 +151,16 @@ pub fn trim(d: &Value) -> Option<Recipe> {
         return None;
     }
     let id = d["id"].as_str()?.to_string();
+    // Recette importée que Jow refuserait de créer (moins de 2 de ses ingrédients) : écartée.
+    let jow_ingredients = d["constituents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ingredient"]["id"].is_string() && c["userText"].is_null())
+        .count();
+    if d["source"] == "web" && jow_ingredients < 2 {
+        return None;
+    }
     let n = &d["nutritionFactsRaw"];
     let slug = text(&d["slug"]);
     let picture = d["editorialPictureUrl"]
