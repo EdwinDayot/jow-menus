@@ -1084,7 +1084,7 @@ impl App {
                     ui.set_width(width - image_width - 32.0);
                     ui.label(theme::heading(&r.title, 30.0).color(p.ink));
                     ui.add_space(2.0);
-                    rating_line(ui, r, &p, 14.0);
+                    rating_line(ui, r, &p, 14.0, false);
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -1792,29 +1792,34 @@ fn toggle_grid(ui: &mut egui::Ui, id: &str, options: &[(&str, &str)], selected: 
     });
 }
 
-fn rating_line(ui: &mut egui::Ui, r: &Recipe, p: &Palette, size: f32) {
+/// Note puis origine (famille Jow, ou « Marmiton »), sur une ligne : l'origine est coupée
+/// (« … ») si la place manque, la note reste toujours visible.
+fn rating_line(ui: &mut egui::Ui, r: &Recipe, p: &Palette, size: f32, compact: bool) {
+    let imported = r.source == web::SOURCE;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(&r.family).size(size).color(p.muted));
-        ui.label(RichText::new("·").size(size).color(p.muted));
         if r.rating_count > 0 {
             theme::star(ui, size - 0.5, p.accent);
             ui.label(
                 theme::heading(format!("{:.1}", r.stars()).replace('.', ","), size).color(p.ink),
             )
-            .on_hover_text(format!("Note Jow sur 5, {} avis", r.rating_count));
-            ui.label(
-                RichText::new(format!("({} avis)", r.rating_count))
-                    .size(size)
-                    .color(p.muted),
-            );
+            .on_hover_text(format!(
+                "Note {} sur 5, {} avis",
+                if imported { "Marmiton" } else { "Jow" },
+                r.rating_count
+            ));
+            let count = if compact {
+                format!("({})", r.rating_count)
+            } else {
+                format!("({} avis)", r.rating_count)
+            };
+            ui.label(RichText::new(count).size(size).color(p.muted));
         } else {
-            ui.label(
-                RichText::new("Nouveau, pas encore d'avis")
-                    .size(size)
-                    .color(p.muted),
-            );
+            ui.label(RichText::new("Pas encore d'avis").size(size).color(p.muted));
         }
+        ui.label(RichText::new("·").size(size).color(p.muted));
+        let origin = if imported { "Marmiton" } else { r.family.as_str() };
+        ui.add(egui::Label::new(RichText::new(origin).size(size).color(p.muted)).truncate());
     });
 }
 
@@ -1899,30 +1904,9 @@ fn recipe_card(ui: &mut egui::Ui, r: &Recipe, width: f32) -> CardAction {
             .layout(Layout::top_down(Align::Min)),
     );
     body.spacing_mut().item_spacing.y = 4.0;
+    body.set_max_width(content.width()); // rien ne déborde de la carte
     body.label(theme::heading(&r.title, 17.0).color(p.ink));
-    body.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(&r.family).size(12.5).color(p.muted));
-        ui.label(RichText::new("·").size(12.5).color(p.muted));
-        if r.rating_count > 0 {
-            theme::star(ui, 12.0, p.accent);
-            ui.label(
-                theme::heading(format!("{:.1}", r.stars()).replace('.', ","), 12.5).color(p.ink),
-            )
-            .on_hover_text(format!("Note Jow sur 5, {} avis", r.rating_count));
-            ui.label(
-                RichText::new(format!("({})", r.rating_count))
-                    .size(12.5)
-                    .color(p.muted),
-            );
-        } else {
-            ui.label(
-                RichText::new("Nouveau, pas encore d'avis")
-                    .size(12.5)
-                    .color(p.muted),
-            );
-        }
-    });
+    rating_line(&mut body, r, &p, 12.5, true);
     body.add_space(6.0);
     body.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -1937,8 +1921,6 @@ fn recipe_card(ui: &mut egui::Ui, r: &Recipe, width: f32) -> CardAction {
                     format!("{:.2}", r.price_cents as f64 / 100.0).replace('.', ",")
                 ),
             );
-        } else if r.source == web::SOURCE {
-            theme::chip(ui, "Marmiton");
         }
     });
     if !r.tools.is_empty() {
