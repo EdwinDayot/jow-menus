@@ -21,8 +21,8 @@ use crate::store;
 pub const SOURCE: &str = "web";
 /// Pause entre deux pages d'un site : on reste un visiteur discret.
 const DELAY: Duration = Duration::from_millis(1200);
-/// Correspondances nom → ingrédient Jow (v2 : contrôle du nom principal, classement de Jow).
-const INGREDIENTS: &str = "web/ingredients-v2.json";
+/// Correspondances nom → ingrédient Jow (v3 : choisies par le modèle local parmi les résultats Jow).
+const INGREDIENTS: &str = "web/ingredients-v3.json";
 const UPLOADED: &str = "web/uploaded.json";
 const QUANTITIES: &str = "web/quantities.json";
 const SEARCH_LOG: &str = "web/searched.json";
@@ -50,29 +50,37 @@ const UNITS: [(&str, &str, &[&str], f64); 17] = [
     ("Litre", "598c237f14246c127285c149", &["cl"], 0.01),
     ("Litre", "598c237f14246c127285c149", &["ml"], 0.001),
     ("Cuillère à soupe", "599215dde9f1de001116bbb6", &["cuillère à soupe", "cuillères à soupe", "cuillerée à soupe", "cuillerées à soupe", "c. à soupe", "c.à soupe", "c à soupe", "càs", "cas", "cs", "c.s."], 1.0),
-    ("Cuillère à café", "599215cce9f1de001116bbb5", &["cuillère à café", "cuillères à café", "cuillerée à café", "cuillerées à café", "c. à café", "c.à café", "c à café", "càc", "cac", "cc", "c.c."], 1.0),
+    ("Cuillère à café", "599215cce9f1de001116bbb5", &["cuillère à café", "cuillères à café", "cuillerée à café", "cuillerées à café", "c. à café", "c.à café", "c à café", "càc", "cac", "cc", "c.c.", "cuillère à thé", "cuillères à thé", "c. à thé", "c.à thé", "c à thé", "cuillère de thé", "cuillères de thé"], 1.0),
     ("Pincée", "59aee0b9ce73010011243bc5", &["pincée", "pincées"], 1.0),
     ("Gousse", "59ad288c7a6c8e0011347126", &["gousse", "gousses"], 1.0),
     ("Tranche", "598c240914246c127285c14c", &["tranche", "tranches"], 1.0),
     ("Sachet", "5a79ef446b179e0014abd602", &["sachet", "sachets"], 1.0),
     ("Verre", "598c980ffd48320011c1af0b", &["verre", "verres"], 1.0),
-    ("Bouquet", "59aafb6b797a8c00111778a6", &["bouquet", "bouquets"], 1.0),
+    ("Bouquet", "59aafb6b797a8c00111778a6", &["bouquet", "bouquets", "botte", "bottes"], 1.0),
     ("Brin", "623b21bae8fcfd16ad7b26ec", &["brin", "brins"], 1.0),
     ("Pièce", "598c23d414246c127285c14b", &["pièce", "pièces"], 1.0),
     ("Cuillère à soupe", "599215dde9f1de001116bbb6", &["cuillère", "cuillères", "cuillerée", "cuillerées"], 1.0),
 ];
 const PIECE: (&str, &str) = ("Pièce", "598c23d414246c127285c14b");
 /// Contenants : « 1 boîte de 400 g de pois chiches » se lit « 400 g de pois chiches ».
-const CONTAINERS: [&str; 22] = [
+/// Seulement suivis de « de » : « carrés de sucre », mais « carré frais » est un fromage.
+const CONTAINERS: [&str; 32] = [
     "boîtes", "boîte", "boites", "boite", "conserves", "conserve", "blocs", "bloc", "poignées",
     "poignée", "pointes", "pointe", "morceaux", "morceau", "feuilles", "feuille", "pots", "pot",
-    "briques", "brique", "paquets", "paquet",
+    "briques", "brique", "paquets", "paquet", "carrés", "carré", "boules", "boule", "dosettes",
+    "dosette", "tablettes", "tablette", "cubes", "cube",
+];
+/// Contenants qui sont des emballages : un poids entre parenthèses y est par emballage.
+const PACKAGES: [&str; 14] = [
+    "boîtes", "boîte", "boites", "boite", "conserves", "conserve", "briques", "brique", "paquets",
+    "paquet", "pots", "pot", "dosettes", "dosette",
 ];
 /// Mots de préparation ou de taille, inutiles pour trouver l'ingrédient.
-const NOISE: [&str; 20] = [
-    "émincés", "émincées", "émincé", "émincée", "hachés", "hachées", "haché", "hachée",
-    "râpé", "râpée", "râpés", "égouttés", "égouttées", "finement", "gros", "grosse", "petit",
-    "petite", "moyen", "moyenne",
+/// (« haché » reste : « bœuf haché » n'est pas « bœuf » ; « petit » aussi : « petit salé ».)
+const NOISE: [&str; 18] = [
+    "émincés", "émincées", "émincé", "émincée", "râpé", "râpée", "râpés", "égouttés",
+    "égouttées", "finement", "gros", "grosse", "moyen", "moyenne", "dégraissé", "dégraissée",
+    "fraîchement", "dissout",
 ];
 /// Famille Jow « Plat » des recettes perso.
 const MAIN_FAMILY: &str = "5fc78542aaaddb03d10f47bc";
@@ -261,7 +269,7 @@ pub struct Line {
 
 fn leading_quantity(s: &str) -> (Option<f64>, &str) {
     let s = s.trim_start();
-    for (word, q) in [("½", 0.5), ("¼", 0.25), ("¾", 0.75), ("une ", 1.0), ("un ", 1.0)] {
+    for (word, q) in [("½", 0.5), ("¼", 0.25), ("¾", 0.75), ("une ", 1.0), ("un ", 1.0), ("demie ", 0.5), ("demi ", 0.5), ("demi-", 0.5)] {
         if let Some(rest) = s.strip_prefix(word) {
             return (Some(q), rest);
         }
@@ -311,14 +319,33 @@ pub fn parse_line(raw: &str) -> Line {
     let text = text.replace('’', "'").to_lowercase();
     let text = text.split(" ou ").next().unwrap_or(&text).trim().to_string();
     let (quantity, rest) = leading_quantity(&text);
-    let rest = rest.trim_start();
+    let mut rest = rest.trim_start();
+    // « 1 bonne cuillère à soupe », « 1 grosse pincée » : l'adjectif cache l'unité.
+    const SIZES: [&str; 14] = [
+        "bonnes ", "bonne ", "bons ", "bon ", "grosses ", "grosse ", "gros ", "petites ",
+        "petite ", "petits ", "petit ", "belles ", "belle ", "grande ",
+    ];
+    // Seulement devant une unité : « petits pois » et « petit salé » restent entiers.
+    let starts_with_unit = |s: &str| {
+        UNITS.iter().any(|(_, _, words, _)| words.iter().any(|w| s.starts_with(w)))
+            || CONTAINERS.iter().any(|c| s.starts_with(c))
+    };
+    while let Some(after) = SIZES
+        .iter()
+        .find_map(|w| rest.strip_prefix(w))
+        .filter(|a| starts_with_unit(a.trim_start()))
+    {
+        rest = after.trim_start();
+    }
     let mut unit = None;
     let mut name = rest;
     let mut best = 0;
     for (jow, _, words, factor) in UNITS {
         for w in words {
             let matches = rest.strip_prefix(w).is_some_and(|after| {
-                after.is_empty() || after.starts_with([' ', '\'', '.'])
+                (after.is_empty() || after.starts_with([' ', '\'', '.']))
+                    // « bouquet garni » est un ingrédient, pas un bouquet de « garni ».
+                    && !after.starts_with(" garni")
             });
             if matches && w.len() > best {
                 best = w.len();
@@ -327,6 +354,29 @@ pub fn parse_line(raw: &str) -> Line {
             }
         }
     }
+    // « 1 filet d'huile d'olive », « 1 trait de tabasco » : une cuillère à soupe, à café.
+    if unit.is_none() {
+        for (prefix, skip, as_unit) in [
+            ("filet d'huile", "filet ", "Cuillère à soupe"),
+            ("filets d'huile", "filets ", "Cuillère à soupe"),
+            ("filet de sauce", "filet ", "Cuillère à soupe"),
+            ("filet de vinaigre", "filet ", "Cuillère à soupe"),
+            ("filet de jus", "filet ", "Cuillère à soupe"),
+            ("trait de ", "trait ", "Cuillère à café"),
+        ] {
+            if name.starts_with(prefix) {
+                unit = Some((as_unit, 1.0));
+                name = &name[skip.len()..];
+                break;
+            }
+        }
+    }
+    // « 1 cuillère à soupe rase de cumin »
+    let trimmed = name.trim_start_matches(['.', ' ']);
+    let name = ["rases ", "rase ", "bombées ", "bombée "]
+        .iter()
+        .find_map(|w| trimmed.strip_prefix(w))
+        .unwrap_or(trimmed);
     let strip_de = |n: &'_ str| -> String {
         let n = n.trim_start_matches(['.', ' ']);
         ["de ", "d'", "des ", "du "]
@@ -337,24 +387,48 @@ pub fn parse_line(raw: &str) -> Line {
     };
     let mut name = strip_de(name);
     let mut quantity = quantity;
+    // Emballage (« 2 boîtes de tomates (400 g) ») : le poids est par boîte. Sinon (« 4 poignées
+    // de choux (300 g) », « 2 courgettes (500 g) »), le poids entre parenthèses est le total.
+    let mut packaged = false;
     if unit.is_none()
-        && let Some(rest) = CONTAINERS.iter().find_map(|c| {
-            name.strip_prefix(c).filter(|r| r.is_empty() || r.starts_with(' '))
+        && let Some((container, rest)) = CONTAINERS.iter().find_map(|c| {
+            name.strip_prefix(c)
+                .filter(|r| [" de ", " d'", " du ", " des "].iter().any(|d| r.starts_with(d)))
+                .map(|r| (*c, r))
         })
     {
+        packaged = PACKAGES.contains(&container);
         let inner = parse_line(&strip_de(rest));
-        name = inner.name;
+        // « 1 cube de volaille » : un cube, c'est du bouillon.
+        name = if ["cube", "cubes", "tablette", "tablettes"].contains(&container)
+            && !inner.name.contains("bouillon")
+            && !inner.name.contains("fond")
+        {
+            format!("bouillon de {}", inner.name)
+        } else {
+            inner.name
+        };
         // « 1 boîte de 400 g de… » : la quantité du contenu compte, multipliée par le nombre.
         if inner.unit.is_some() {
             quantity = Some(quantity.unwrap_or(1.0) * inner.quantity.unwrap_or(1.0));
             unit = inner.unit;
         }
     }
+    // « 1 noix de beurre » : c'est du beurre (mais « noix de cajou » reste des noix de cajou).
+    for nut in ["noix de beurre", "noisette de beurre", "noisettes de beurre"] {
+        if name.starts_with(nut) {
+            name = "beurre".to_string();
+        }
+    }
     // « 1 boîte de tomates pelées (400 g) » : le poids entre parenthèses fait foi.
     if unit.is_none() && !aside.trim().is_empty() {
         let inside = parse_line(&aside);
         if inside.unit.is_some() && inside.name.is_empty() {
-            quantity = Some(quantity.unwrap_or(1.0) * inside.quantity.unwrap_or(1.0));
+            quantity = Some(if packaged {
+                quantity.unwrap_or(1.0) * inside.quantity.unwrap_or(1.0)
+            } else {
+                inside.quantity.unwrap_or(1.0)
+            });
             unit = inside.unit;
         }
     }
@@ -363,7 +437,11 @@ pub fn parse_line(raw: &str) -> Line {
         .filter(|w| !NOISE.contains(w))
         .collect();
     let name = name.join(" ");
-    let name = name.split(" en ").next().unwrap_or(&name);
+    // La suite après « en », « dans » précise l'usage, pas l'ingrédient (« pour » non :
+    // « pains pour hamburger », « riz pour risotto »).
+    let name = [" en ", " dans "]
+        .iter()
+        .fold(name.as_str(), |n, cut| n.split(cut).next().unwrap_or(n));
     Line {
         quantity,
         unit,
@@ -382,7 +460,11 @@ fn words(s: &str) -> Vec<String> {
 
 /// Noms que Jow connaît sous un autre nom (sa recherche ne fait pas le lien).
 fn canonical(name: &str) -> String {
-    const SYNONYMS: [(&str, &str); 8] = [
+    const SYNONYMS: [(&str, &str); 12] = [
+        ("blancs de poulet", "escalope de poulet"),
+        ("blanc de poulet", "escalope de poulet"),
+        ("jaunes d'oeuf", "oeuf"),
+        ("lentilles vertes", "lentilles"),
         ("steaks de soja", "steak végétal"),
         ("steak de soja", "steak végétal"),
         ("steaks vegetariens", "steak végétal"),
@@ -392,11 +474,29 @@ fn canonical(name: &str) -> String {
         ("pates a lasagne", "lasagnes"),
         ("feuilles de lasagne", "lasagnes"),
     ];
+    // Noms génériques : la variante courante (et pour le bouillon, celle qui va à tous les régimes).
+    const GENERIC_NAMES: [(&str, &str); 14] = [
+        ("pomme de terre", "pommes de terre"),
+        ("lardons allumette", "lardons"),
+        ("bouillon culinaire", "bouillon de légumes"),
+        ("mais", "maïs en conserve"),
+        ("oignons verts", "cébette"),
+        ("bouillon", "bouillon de légumes"),
+        ("cube de bouillon", "bouillon de légumes"),
+        ("cube de bouillon culinaire", "bouillon de légumes"),
+        ("tablette de bouillon", "bouillon de légumes"),
+        ("oignon", "oignon jaune"),
+        ("saumon", "saumon frais"),
+        ("jambon cuit", "jambon blanc"),
+        ("tofu", "tofu nature"),
+        ("lait de soja", "boisson soja"),
+    ];
     // Comparés mot à mot, sans pluriel : « pâtes à lasagnes », « steaks de soja à la tomate ».
     let n = words(name);
-    SYNONYMS
+    GENERIC_NAMES
         .iter()
-        .find(|(from, _)| n.starts_with(&words(from)))
+        .find(|(from, _)| n == words(from))
+        .or_else(|| SYNONYMS.iter().find(|(from, _)| n.starts_with(&words(from))))
         .map(|(_, to)| to.to_string())
         .unwrap_or_else(|| name.to_string())
 }
@@ -455,7 +555,31 @@ pub struct JowIngredient {
 /// Ingrédient Jow pour un nom (déjà canonique) : parmi les 5 premiers résultats de la recherche
 /// Jow qui sont bien cet ingrédient, le plus proche du nom (l'ordre de Jow comptant aussi : il
 /// classe bien « Lasagnes » avant « Pâtes (spaghetti) »), avec son régime et ses unités.
-fn lookup(client: &Client, name: &str) -> Result<Option<JowIngredient>, String> {
+///
+/// Avec un modèle local, c'est lui qui choisit parmi les 8 premiers résultats (sauf correspondance
+/// exacte, mêmes mots) : les règles de mots ne départagent pas « Oignon jaune » d'« Oignon
+/// nouveau » ni « Steak haché » de « Steak végétal ». Sans modèle, le plus proche par les mots.
+fn lookup(client: &Client, name: &str, model: Option<&str>) -> Result<Option<JowIngredient>, String> {
+    // « oignon haché » : Jow n'a que l'oignon ; on le reprend sans la préparation. (« bœuf
+    // haché », lui, existe tel quel et est trouvé au premier essai.)
+    let found = lookup_as_written(client, name, model)?;
+    let plain: Vec<&str> = name
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                normalize(w).as_str(),
+                "hache" | "haches" | "hachee" | "hachees" | "ecrase" | "ecrasee" | "ecrasees"
+                    | "ecrases" | "moulu" | "moulue" | "pele" | "pelee" | "pelees" | "epepinees"
+            )
+        })
+        .collect();
+    if found.is_none() && plain.len() < name.split_whitespace().count() && !plain.is_empty() {
+        return lookup_as_written(client, &plain.join(" "), model);
+    }
+    Ok(found)
+}
+
+fn lookup_as_written(client: &Client, name: &str, model: Option<&str>) -> Result<Option<JowIngredient>, String> {
     // Jow trouve mieux au singulier en -x (« poireaux » → « poireau »).
     let query = name
         .split(' ')
@@ -465,24 +589,37 @@ fn lookup(client: &Client, name: &str) -> Result<Option<JowIngredient>, String> 
     let found = client.call(
         Method::GET,
         &format!(
-            "/ingredients/search?query={}&limit=5&start=0&availabilityZoneId=FR",
+            "/ingredients/search?query={}&limit=8&start=0&availabilityZoneId=FR",
             url_encode(&query)
         ),
         None,
         None,
     )?;
-    let best = found.as_array().and_then(|a| {
-        a.iter()
+    let results: Vec<&Value> = found.as_array().into_iter().flatten().collect();
+    let label = |v: &Value| v["name"].as_str().unwrap_or_default().to_string();
+    let sorted_words = |s: &str| {
+        let mut w = words(s);
+        w.sort();
+        w
+    };
+    let exact = results.iter().find(|v| sorted_words(&label(v)) == sorted_words(name));
+    let best: Option<&Value> = match (exact, model) {
+        (Some(v), _) => Some(v),
+        (None, Some(model)) if !results.is_empty() => {
+            let options: Vec<String> = results.iter().map(|v| label(v)).collect();
+            crate::enrich::choose_ingredient(model, name, &options)?.map(|i| results[i])
+        }
+        _ => results
+            .iter()
             .enumerate()
-            .filter(|(_, v)| same_ingredient(name, v["name"].as_str().unwrap_or_default()))
+            .filter(|(_, v)| same_ingredient(name, &label(v)))
             .max_by(|(i, x), (j, y)| {
-                let score = |v: &Value, k: usize| {
-                    closeness(name, v["name"].as_str().unwrap_or_default()) - k as f64 * 0.3
-                };
+                let score = |v: &Value, k: usize| closeness(name, &label(v)) - k as f64 * 0.3;
                 score(x, *i).total_cmp(&score(y, *j))
             })
-    });
-    let Some((_, i)) = best else {
+            .map(|(_, v)| *v),
+    };
+    let Some(i) = best else {
         return Ok(None);
     };
     let id = i["id"].as_str().unwrap_or_default().to_string();
@@ -565,10 +702,9 @@ impl Matcher {
             return Ok(None);
         }
         if let Some(hit) = self.cache.get(&key) {
-            // Correspondances gardées avant le contrôle `same_ingredient` : revérifiées.
-            return Ok(hit.clone().filter(|j| same_ingredient(name, &j.name)));
+            return Ok(hit.clone());
         }
-        let hit = lookup(&self.client, name)?;
+        let hit = lookup(&self.client, name, self.model.as_deref())?;
         self.cache.insert(key, hit.clone());
         thread::sleep(Duration::from_millis(150));
         Ok(hit)
@@ -576,6 +712,7 @@ impl Matcher {
 
     /// Cherche d'avance chez Jow, sur plusieurs fils, les ingrédients pas encore en cache.
     pub fn prefetch(&mut self, names: &[String]) -> Result<(), String> {
+        let model = self.model.as_deref();
         let mut todo: Vec<(String, String)> = Vec::new();
         for n in names {
             let name = canonical(n);
@@ -592,7 +729,7 @@ impl Matcher {
                     s.spawn(move || {
                         let client = Client::new();
                         part.iter()
-                            .map(|(key, name)| Ok((key.clone(), lookup(&client, name)?)))
+                            .map(|(key, name)| Ok((key.clone(), lookup(&client, name, model)?)))
                             .collect()
                     })
                 })
@@ -650,6 +787,46 @@ fn web_id(url: &str) -> String {
         "web-{}",
         url.trim_end_matches(".aspx").rsplit(['_', '/']).next().unwrap_or_default()
     )
+}
+
+/// (viande, porc, poisson ou fruits de mer) mentionnés dans une ligne d'ingrédient. Une mention
+/// végétale (« steak végétal », « lardons de soja ») l'emporte ; « beurre pour le moule » n'est
+/// pas une moule.
+pub fn animal_kinds(line: &str) -> (bool, bool, bool) {
+    const MEAT: [&str; 37] = [
+        "boeuf", "veau", "agneau", "mouton", "poulet", "poule", "poulets", "dinde", "canard",
+        "volaille", "lapin", "pintade", "caille", "coquelet", "gibier", "biche", "chevreuil",
+        "sanglier", "magret", "gesier", "gesiers", "foie", "viande", "viandes", "gelatine",
+        "merguez", "rosbif", "bavette", "entrecote", "paleron", "gigot", "escalope", "escalopes",
+        "cuisse", "cuisses", "steak", "steaks",
+    ];
+    const PORK: [&str; 27] = [
+        "porc", "jambon", "lard", "lardon", "lardons", "bacon", "pancetta", "coppa", "speck", "poitrine",
+        "chorizo", "saucisse", "saucisses", "saucisson", "saucissons", "andouille", "boudin",
+        "rillettes", "travers", "palette", "echine", "knack", "knacks", "prosciutto", "serrano",
+        "mortadelle", "chipolata",
+    ];
+    const FISH: [&str; 37] = [
+        "poisson", "poissons", "saumon", "thon", "cabillaud", "colin", "merlu", "lotte", "truite",
+        "sardine", "sardines", "maquereau", "dorade", "daurade", "sole", "anchois", "crevette",
+        "crevettes", "gambas", "moule", "moules", "saint", "calamar", "calamars", "seiche",
+        "poulpe", "surimi", "huitre", "huitres", "crabe", "homard", "langoustine", "langoustines",
+        "fumet", "nuoc", "bonite", "haddock",
+    ];
+    const PLANT: [&str; 10] = [
+        "vegetal", "vegetale", "vegetaux", "vegetales", "vege", "veggie", "soja", "seitan", "tofu",
+        "tempeh",
+    ];
+    let text = normalize(line).replace("pour le moule", "").replace("moule a ", "");
+    // Chaque mot aussi sans son pluriel (« coquelets », « poitrines »).
+    let ws: Vec<&str> = text.split(' ').flat_map(|w| [w, singular(w)]).collect();
+    if ws.iter().any(|w| PLANT.contains(w)) {
+        return (false, false, false);
+    }
+    let has = |list: &[&str]| ws.iter().any(|w| list.contains(w));
+    // « saint » seul n'est un fruit de mer que dans « saint-jacques ».
+    let fish = has(&FISH) && (text.contains("saint jacques") || ws.iter().any(|w| *w != "saint" && FISH.contains(w)));
+    (has(&MEAT), has(&PORK), fish)
 }
 
 /// Lignes d'ingrédients d'une recette schema.org ; « sel, poivre » sans quantité en donne deux.
@@ -715,6 +892,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Val
                     "quantityPerCover": 0,
                     "unit": {"id": j.units[0].1, "name": j.units[0].0},
                     "isOptional": false,
+                    "line": raw,
                 })),
                 None if NEUTRAL.iter().any(|n| normalize(&line.name).starts_with(n)) => {}
                 None => unknown = true,
@@ -756,6 +934,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Val
                     "quantityPerCover": qty,
                     "unit": {"id": unit_id, "name": unit_name},
                     "isOptional": false,
+                    "line": raw,
                 }));
             }
             _ => {
@@ -775,6 +954,7 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Val
                     "unit": {"id": unit_id, "name": unit_name},
                     "isOptional": false,
                     "userText": raw,
+                    "line": raw,
                 }));
             }
         }
@@ -797,15 +977,40 @@ pub fn to_jow(url: &str, r: &Value, matcher: &mut Matcher, previous: Option<&Val
         }),
     };
     let mut envies = Vec::new();
+    // Viande, porc, poisson : lus dans chaque ligne d'origine, sans dépendre du modèle (qui se
+    // trompe parfois) ni de la traduction en ingrédient Jow (qui peut manquer).
+    for raw in &lines {
+        let (meat, pork, fish) = animal_kinds(raw);
+        if meat || pork || fish {
+            for d in ["vegetarian", "vegan"] {
+                habits.insert(d, false);
+            }
+        }
+        if meat || pork {
+            habits.insert("pescatarian", false);
+        }
+        if pork {
+            habits.insert("porkless", false);
+        }
+    }
     match &rating {
         Some(rating) => {
-            for (d, on) in habits.iter_mut() {
-                *on &= rating.diets.get(*d).copied().unwrap_or(false);
+            // Le modèle ne décide que de ce que ce contrôle ne couvre pas : produits laitiers,
+            // gluten, produits animaux pour le vegan.
+            for d in ["vegan", "glutenFree", "dairyFree"] {
+                if rating.diets.get(d) != Some(&true) {
+                    habits.insert(d, false);
+                }
             }
             // Plus de 900 kcal par portion n'est pas un repas équilibré, quoi qu'en dise le modèle.
             envies.extend(rating.envies.iter().filter(|e| *e != "balanced" || kcal <= 900.0).cloned());
         }
-        None if unknown => habits.values_mut().for_each(|on| *on = false),
+        // Sans modèle, une ligne sans équivalent Jow laisse ces trois régimes inconnus.
+        None if unknown => {
+            for d in ["vegan", "glutenFree", "dairyFree"] {
+                habits.insert(d, false);
+            }
+        }
         None => {}
     }
     if protein >= 30.0 {
@@ -1293,9 +1498,36 @@ mod tests {
         assert_eq!(parse_line("2 boîtes de 250 g de tofu"), line(Some(500.0), g, "tofu"));
         assert_eq!(parse_line("1 bloc de tofu nature"), line(Some(1.0), None, "tofu nature"));
         assert_eq!(parse_line("2 oignons émincés"), line(Some(2.0), None, "oignons"));
+        assert_eq!(parse_line("400 g de boeuf haché"), line(Some(400.0), g, "boeuf haché"));
+        assert_eq!(parse_line("0.25 boule de céleri (150 g)"), line(Some(150.0), g, "céleri"));
+        assert_eq!(parse_line("4 poignées de choux de bruxelles (300 - 350 gr)"), line(Some(300.0), g, "choux de bruxelles"));
+        assert_eq!(parse_line("2 boîtes de tomates pelées (400 g)"), line(Some(800.0), g, "tomates pelées"));
+        assert_eq!(parse_line("1 bouquet garni"), line(Some(1.0), None, "bouquet garni"));
+        assert_eq!(parse_line("1 bonne cuillère à soupe d'huile d'olive"), line(Some(1.0), Some(("Cuillère à soupe", 1.0)), "huile d'olive"));
+        assert_eq!(parse_line("petits pois surgelés"), line(None, None, "petits pois surgelés"));
+        assert_eq!(parse_line("500 g de petit salé"), line(Some(500.0), g, "petit salé"));
+        assert_eq!(parse_line("1 grosse pincée de sel"), line(Some(1.0), Some(("Pincée", 1.0)), "sel"));
+        assert_eq!(parse_line("1 petite boîte de champignons de Paris"), line(Some(1.0), None, "champignons de paris"));
+        assert_eq!(parse_line("0.5 cuillère de thé de thym"), line(Some(0.5), Some(("Cuillère à café", 1.0)), "thym"));
+        assert_eq!(parse_line("1 filet d'huile d'olive"), line(Some(1.0), Some(("Cuillère à soupe", 1.0)), "huile d'olive"));
+        assert_eq!(parse_line("1 cuillère à soupe rase de cumin"), line(Some(1.0), Some(("Cuillère à soupe", 1.0)), "cumin"));
+        assert_eq!(parse_line("2 tablettes de bouillon de poule dégraissé"), line(Some(2.0), None, "bouillon de poule"));
+        assert_eq!(parse_line("0.5 botte de basilic"), line(Some(0.5), Some(("Bouquet", 1.0)), "basilic"));
+        assert_eq!(canonical("jaunes d'oeuf"), "oeuf");
+        assert_eq!(parse_line("1 cube de Volaille"), line(Some(1.0), None, "bouillon de volaille"));
+        assert_eq!(parse_line("300 g de Volaille"), line(Some(300.0), g, "volaille"));
+        assert_eq!(parse_line("1 cube de bouillon de volaille dissout dans 1/2 verre d'eau"), line(Some(1.0), None, "bouillon de volaille"));
+        assert_eq!(canonical("bouillon culinaire"), "bouillon de légumes");
+        assert_eq!(canonical("cubes de bouillon"), "bouillon de légumes");
+        assert_eq!(canonical("bouillon de volaille"), "bouillon de volaille");
         assert_eq!(parse_line("2 cuillères d'huile"), line(Some(2.0), Some(("Cuillère à soupe", 1.0)), "huile"));
         assert_eq!(parse_line("1 courgette coupée en dés"), line(Some(1.0), None, "courgette coupée"));
         assert_eq!(parse_line("1 boîte de tomates pelées (400 g)"), line(Some(400.0), g, "tomates pelées"));
+        assert_eq!(parse_line("1 c. à thé de sel"), line(Some(1.0), Some(("Cuillère à café", 1.0)), "sel"));
+        assert_eq!(parse_line("demi concombre"), line(Some(0.5), None, "concombre"));
+        assert_eq!(parse_line("1 noix de beurre"), line(Some(1.0), None, "beurre"));
+        assert_eq!(parse_line("4 carrés de sucre"), line(Some(4.0), None, "sucre"));
+        assert_eq!(parse_line("1 carré frais"), line(Some(1.0), None, "carré frais"));
     }
 
     #[test]
@@ -1345,6 +1577,22 @@ mod tests {
         assert!(same_ingredient("purée de tomate", "Tomate (purée)"));
         assert!(same_ingredient(&canonical("steaks de soja à la tomate"), "Steak végétal"));
         assert_eq!(canonical("pâtes à lasagnes"), "lasagnes");
+    }
+
+    #[test]
+    fn spots_meat_pork_and_fish_in_lines() {
+        assert_eq!(animal_kinds("1 kg de noix de veau"), (true, false, false));
+        assert_eq!(animal_kinds("4 tranches de speck (épaule de porc fumée)"), (false, true, false));
+        assert_eq!(animal_kinds("400 blanquette de dinde"), (true, false, false));
+        assert_eq!(animal_kinds("200 g de noix de Saint-Jacques"), (false, false, true));
+        assert_eq!(animal_kinds("30 g de beurre + beurre pour le moule"), (false, false, false));
+        assert_eq!(animal_kinds("4 steaks de soja à la tomate"), (false, false, false));
+        assert_eq!(animal_kinds("200 g de lardons végétaux"), (false, false, false));
+        assert_eq!(animal_kinds("1 oignon nouveau"), (false, false, false));
+        assert_eq!(animal_kinds("200 g de semoule"), (false, false, false));
+        assert_eq!(animal_kinds("1 cube de bouillon de volaille"), (true, false, false));
+        assert_eq!(animal_kinds("3 coquelets (fermiers)"), (true, false, false));
+        assert_eq!(animal_kinds("200 g de poitrine fumée"), (false, true, false));
     }
 
     #[test]
@@ -1622,5 +1870,62 @@ mod refresh_real {
             }
         }
         println!("{n} recettes relues en {:.0} s", start.elapsed().as_secs_f64());
+    }
+}
+
+
+#[cfg(test)]
+mod audit_real {
+    use super::*;
+
+    /// Rapport de toutes les traductions d'ingrédients des recettes importées (hors réseau si les
+    /// fiches sont enregistrées) : `cargo test audit_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn audit_real() {
+        let mut matcher = Matcher::new(crate::llm::Settings::load().model);
+        let out = std::env::var("AUDIT").unwrap();
+        let docs: Vec<Value> = std::fs::read_dir(crate::store::path("web/recipes")).unwrap().flatten()
+            .filter_map(|e| crate::catalog::read_doc(e.file_name().to_string_lossy().trim_end_matches(".json.gz")))
+            .collect();
+        let names: Vec<String> = docs.iter().flat_map(|d| ingredient_lines(&d["source"])).map(|l| parse_line(&l).name).collect();
+        let start = std::time::Instant::now();
+        matcher.prefetch(&names).unwrap();
+        matcher.save();
+        println!("ingrédients cherchés en {:.0} s", start.elapsed().as_secs_f64());
+        let mut rows = vec!["id\ttitre\tligne\tportions\tjow\tquantite_totale\tunite\ttype".to_string()];
+        for e in std::fs::read_dir(crate::store::path("web/recipes")).unwrap().flatten() {
+            let id = e.file_name().to_string_lossy().trim_end_matches(".json.gz").to_string();
+            let mut prev = crate::catalog::read_doc(&id).unwrap();
+            // RERATE : redemande au modèle son avis sur le régime (titre et envies gardés).
+            if let (Ok(_), Some(model)) = (std::env::var("RERATE"), crate::llm::Settings::load().model) {
+                let lines = ingredient_lines(&prev["source"]);
+                let directions = steps(&prev["source"]["recipeInstructions"]);
+                if let Some(r) = crate::enrich::rate(&model, prev["title"].as_str().unwrap_or_default(), &lines, &directions).unwrap() {
+                    prev["modelDiets"] = json!(r.diets);
+                }
+            }
+            let Some(doc) = to_jow(prev["url"].as_str().unwrap(), &prev["source"], &mut matcher, Some(&prev)).unwrap() else {
+                rows.push(format!("{id}\t{}\t(recette écartée)\t\t\t\t\t", prev["title"]));
+                continue;
+            };
+            if std::env::var("APPLY").is_ok() {
+                crate::catalog::add_web(&doc).unwrap();
+            }
+            let covers = as_number(&doc["source"]["recipeYield"]).filter(|y| *y >= 1.0).unwrap_or(4.0);
+            for (kind, key) in [("panier", "constituents"), ("placard", "additionalConstituents")] {
+                for c in doc[key].as_array().unwrap() {
+                    let kind = if c["userText"].is_string() { "texte libre" } else { kind };
+                    rows.push(format!("{id}\t{}\t{}\t{covers}\t{}\t{}\t{}\t{kind}",
+                        doc["title"].as_str().unwrap(), c["line"].as_str().unwrap_or("?"),
+                        c["ingredient"]["name"].as_str().unwrap_or("?"),
+                        (c["quantityPerCover"].as_f64().unwrap_or(0.0) * covers * 1000.0).round() / 1000.0,
+                        c["unit"]["name"].as_str().unwrap_or("?")));
+                }
+            }
+        }
+        matcher.save();
+        std::fs::write(&out, rows.join("\n")).unwrap();
+        println!("{} lignes écrites dans {out}", rows.len() - 1);
     }
 }

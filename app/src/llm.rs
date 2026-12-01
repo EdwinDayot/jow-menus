@@ -255,9 +255,9 @@ pub fn convert(
     };
     let factor = if prompt_unit(jow) != jow { 0.001 } else { 1.0 };
     let total = count * each * factor;
-    // Garde-fou : plus de 5 kg, 5 L ou 20 cuillères, pièces… pour une seule ligne, c'est une
+    // Garde-fou : plus de 5 kg, 5 L ou 10 cuillères, pièces… pour une seule ligne, c'est une
     // erreur du modèle.
-    let limit = if factor == 1.0 { 20.0 } else { 5.0 };
+    let limit = if factor == 1.0 { 10.0 } else { 5.0 };
     let plausible = total > 0.0 && total.is_finite() && total <= limit;
     Ok(plausible.then(|| (total, jow.clone())))
 }

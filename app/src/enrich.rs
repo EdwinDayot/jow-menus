@@ -32,11 +32,37 @@ pub struct Rating {
     pub diets: HashMap<String, bool>,
 }
 
+/// Produit Jow qui correspond exactement à une ligne de recette, parmi `options` (résultats de
+/// la recherche Jow) ; `None` si aucun ne convient.
+pub fn choose_ingredient(model: &str, line: &str, options: &[String]) -> Result<Option<usize>, String> {
+    let prompt = format!(
+        "Ligne d'une recette : « {line} ».\nProduits du supermarché :\n{}\n\n\
+         Quel produit correspond exactement à l'ingrédient de la ligne : même produit, même \
+         variante, même préparation ? Un produit fumé, pané, à la tomate, végétal, protéiné, \
+         sans gluten, en tranches, de charcuterie ou déjà cuisiné ne convient que si la ligne le \
+         dit. Si la ligne ne précise pas, choisis la version la plus courante et la plus neutre \
+         (nature, crue ou à cuire ; légumes pour un bouillon). Réponds -1 si aucun ne convient.",
+        options.iter().enumerate().map(|(i, o)| format!("{i}. {o}")).collect::<Vec<_>>().join("\n")
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {"choix": {"type": "integer", "minimum": -1, "maximum": options.len() as i64 - 1}},
+        "required": ["choix"],
+    });
+    let answer = crate::llm::chat_json(model, &prompt, &schema)?;
+    Ok(answer
+        .and_then(|a| a["choix"].as_i64())
+        .filter(|c| *c >= 0 && (*c as usize) < options.len())
+        .map(|c| c as usize))
+}
+
 /// Régime et envies d'une recette d'après son titre, ses lignes d'ingrédients et ses étapes.
 pub fn rate(model: &str, title: &str, lines: &[String], steps: &[String]) -> Result<Option<Rating>, String> {
     let prompt = format!(
         "Recette : « {title} ».\nIngrédients :\n{}\nÉtapes :\n{}\n\n\
-         Régimes : réponds vrai seulement si la recette respecte entièrement le régime.\n{}\n\n\
+         Régimes : réponds vrai seulement si la recette respecte entièrement le régime, avec les \
+         conventions des applis de recettes : les fromages (parmesan compris), les œufs, le beurre \
+         et le miel sont végétariens ; un bouillon sans précision est un bouillon de légumes.\n{}\n\n\
          Envies : donne une note de 0 à 10 pour chaque critère, en utilisant toute l'échelle.\n{}\n\n\
          titre : un titre clair qui décrit le plat, à la manière de Jow : le plat et ses \
          ingrédients principaux, 50 caractères au plus, sans superlatif ni nom de personne \

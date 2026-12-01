@@ -20,7 +20,7 @@ use crate::jow::{ApiError, Client};
 use crate::store;
 
 /// Changer de nom quand les champs de `Recipe` changent : l'app reconstruit alors depuis le cache.
-const CATALOG: &str = "catalog-v8.json";
+const CATALOG: &str = "catalog-v9.json";
 const DELAY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Serialize, Deserialize)]
